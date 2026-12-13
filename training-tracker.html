@@ -1479,6 +1479,7 @@
       </div>
       <div id="detail-modal-body" class="modal-body"></div>
       <div class="modal-footer">
+        <button type="button" id="btn-edit-workout" class="btn-secondary btn-sm">Edit Workout</button>
         <button type="button" id="btn-detail-csv" class="btn-primary btn-sm">Download CSV</button>
         <button type="button" id="btn-detail-txt" class="btn-secondary btn-sm">Download TXT</button>
         <button type="button" id="btn-detail-delete" class="btn-ghost btn-sm" style="border: 1px solid var(--border);">Delete</button>
@@ -2521,6 +2522,92 @@
         document.getElementById("modal-detail").classList.remove("hidden");
       }
 
+      // Edit a detached draft; cancel never modifies history.
+      function editSavedWorkout() {
+        const original = state.history.find(w => w.id === state.detailWorkoutId);
+        if (!original) return;
+        const dialog = document.createElement("dialog");
+        dialog.setAttribute("aria-label", "Edit Workout");
+        dialog.style.cssText = "background:#000;color:#fff;border:1px solid #777;border-radius:12px;width:min(92vw,520px);max-height:85vh;overflow:auto;padding:16px;";
+        dialog.innerHTML = '<form><h2>Edit Workout</h2><label>Workout name<input name="workoutName" required style="width:100%;margin:8px 0 16px;"></label><div data-rows></div><p style="font-size:13px;">New sets use the workout end time as an approximate timestamp. Reducing the count removes the most recent sets of that exercise.</p><p data-error role="alert"></p><button type="button" class="btn-secondary" data-add>Add Exercise</button><div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap;"><button type="submit" class="btn-primary">Save Changes</button><button type="button" class="btn-secondary" data-cancel>Cancel</button></div></form>';
+        const form = dialog.querySelector("form");
+        const rows = dialog.querySelector("[data-rows]");
+        const error = dialog.querySelector("[data-error]");
+        form.elements.workoutName.value = original.name;
+        const originals = new Map((original.exercises || []).map(ex => [ex.id, ex]));
+        function addRow(ex) {
+          const row = document.createElement("fieldset");
+          row.style.cssText = "border:1px solid #666;padding:12px;margin:0 0 12px;min-width:0;";
+          row.innerHTML = '<legend>Exercise</legend><label>Exercise name<input data-name required style="width:100%;margin:6px 0;"></label><label>Muscle group<select data-muscle style="width:100%;margin:6px 0;"></select></label><label>Number of sets<input data-count type="number" min="0" max="1000" step="1" required style="width:100%;margin:6px 0;"></label><button type="button" class="btn-secondary btn-sm" data-minus>−1 set</button> <button type="button" class="btn-secondary btn-sm" data-plus>+1 set</button> <button type="button" class="btn-secondary btn-sm" data-remove>Remove exercise</button>';
+          const name = row.querySelector("[data-name]");
+          const muscle = row.querySelector("[data-muscle]");
+          const count = row.querySelector("[data-count]");
+          row.dataset.exerciseId = ex.id;
+          name.value = ex.name;
+          muscle.innerHTML = buildMuscleOptionsHTML(getExerciseMuscle(ex));
+          count.value = ex.sets.length;
+          function labelRow() {
+            const label = name.value.trim() || "New exercise";
+            row.querySelector("legend").textContent = label;
+            row.querySelector("[data-minus]").setAttribute("aria-label", "Remove one set from " + label);
+            row.querySelector("[data-plus]").setAttribute("aria-label", "Add one set to " + label);
+            row.querySelector("[data-remove]").setAttribute("aria-label", "Remove exercise " + label);
+          }
+          name.addEventListener("input", labelRow);
+          name.addEventListener("change", () => { if (!originals.has(ex.id)) muscle.value = guessMuscleForExercise(name.value); });
+          row.querySelector("[data-minus]").addEventListener("click", () => { count.value = Math.max(0, (Number(count.value) || 0) - 1); });
+          row.querySelector("[data-plus]").addEventListener("click", () => { count.value = Math.min(1000, (Number(count.value) || 0) + 1); });
+          row.querySelector("[data-remove]").addEventListener("click", () => { row.remove(); dialog.querySelector("[data-add]").focus(); });
+          rows.appendChild(row);
+          labelRow();
+          return name;
+        }
+        (original.exercises || []).forEach(addRow);
+        dialog.querySelector("[data-add]").addEventListener("click", () => addRow({id:generateId("ex_"),name:"",muscle:"Unassigned",sets:[]}).focus());
+        dialog.querySelector("[data-cancel]").addEventListener("click", () => dialog.close());
+        dialog.addEventListener("close", () => {
+          dialog.remove();
+          document.getElementById("btn-edit-workout").focus();
+        });
+        form.addEventListener("submit", e => {
+          e.preventDefault();
+          const name = form.elements.workoutName.value.trim();
+          if (!name) { error.textContent = "Enter a workout name."; return; }
+          const exercises = [];
+          for (const row of rows.children) {
+            const exName = row.querySelector("[data-name]").value.trim();
+            const count = Number(row.querySelector("[data-count]").value);
+            if (!exName || !Number.isInteger(count) || count < 0 || count > 1000) {
+              error.textContent = "Enter an exercise name and a valid set count (0–1000).";
+              return;
+            }
+            const old = originals.get(row.dataset.exerciseId);
+            const sets = (old ? old.sets : []).slice(0, count);
+            while (sets.length < count) sets.push({timestamp: original.endTime || original.startTime});
+            exercises.push({...(old || {}), id:row.dataset.exerciseId, name:exName, muscle:normalizeMuscleName(row.querySelector("[data-muscle]").value) || "Unassigned", sets});
+          }
+          const updated = {...original, name, fileId:name === original.name ? original.fileId : formatDateISO(original.startTime) + "_" + sanitizeFilename(name), exercises, totalSets:countSessionSets(exercises)};
+          const next = state.history.map(w => w.id === original.id ? updated : w);
+          try {
+            localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(next));
+          } catch (_) {
+            error.textContent = "Could not save changes. Storage may be full. Your original workout is unchanged.";
+            return;
+          }
+          state.history = next;
+          if (state.lastSavedWorkout && state.lastSavedWorkout.id === updated.id) state.lastSavedWorkout = updated;
+          renderHistoryView();
+          renderAnalyzeView();
+          renderTrainView();
+          openWorkoutDetail(updated.id);
+          dialog.close();
+          showToast("Workout changes saved");
+        });
+        document.body.appendChild(dialog);
+        dialog.showModal();
+        form.elements.workoutName.focus();
+      }
+
       function closeWorkoutDetail() {
         document.getElementById("modal-detail").classList.add("hidden");
         state.detailWorkoutId = null;
@@ -3165,6 +3252,8 @@
             e.target.value = "";
           }
         });
+
+        document.getElementById("btn-edit-workout").addEventListener("click", editSavedWorkout);
 
         // Detail Modal Actions & Inline Muscle Reassignment
         document.getElementById("btn-close-detail").addEventListener("click", closeWorkoutDetail);
