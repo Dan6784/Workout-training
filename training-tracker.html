@@ -1304,6 +1304,7 @@
       </div>
 
       <!-- Export & Backup Controls -->
+      <div style="margin-bottom:12px;"><button type="button" id="btn-github-sync" class="btn-secondary">GitHub Sync Settings</button><p id="github-sync-status" role="status" aria-live="polite" style="font-size:13px;margin:6px 0;">Cloud sync not configured</p></div>
       <div class="history-toolbar">
         <button id="btn-export-all-csv" type="button" class="btn-secondary">Export All (CSV)</button>
         <button id="btn-backup-json" type="button" class="btn-secondary">Backup (JSON)</button>
@@ -1885,6 +1886,7 @@
       function saveMuscleMap() {
         try {
           localStorage.setItem(STORAGE_KEYS.MUSCLE_MAP, JSON.stringify(state.muscleMap));
+          scheduleGithubSync();
         } catch (_) {
           // Ignore storage quota warning here
         }
@@ -1897,6 +1899,7 @@
           } else {
             localStorage.removeItem(STORAGE_KEYS.ACTIVE);
           }
+          scheduleGithubSync();
         } catch (_) {
           showToast("Storage full — export JSON backup");
         }
@@ -1906,6 +1909,7 @@
         try {
           state.history.sort((a, b) => (b.startTime || 0) - (a.startTime || 0));
           localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(state.history));
+          scheduleGithubSync();
         } catch (_) {
           showToast("Storage error saving history");
         }
@@ -2590,6 +2594,7 @@
           const next = state.history.map(w => w.id === original.id ? updated : w);
           try {
             localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(next));
+          scheduleGithubSync();
           } catch (_) {
             error.textContent = "Could not save changes. Storage may be full. Your original workout is unchanged.";
             return;
@@ -3361,9 +3366,211 @@
       /* =======================================================================
          INITIALIZATION
       ======================================================================= */
+      // GitHub cloud sync. Only workout data is sent; credentials stay on this device.
+      const SYNC_CONFIG = "oled_fit_github_sync_config_v1";
+      const SYNC_BASE = "oled_fit_github_sync_base_v1:";
+      let syncConfig = null, syncBusy = false, syncTimer = null, syncBlocked = false;
+      let syncGeneration = 0, syncConflict = null;
+      function syncStatus(message) {
+        const el = document.getElementById("github-sync-status");
+        if (el && el.textContent !== message) el.textContent = message;
+      }
+      function syncSnapshot() {
+        return {version:1, history:state.history, activeSession:state.activeSession, muscleMap:state.muscleMap};
+      }
+      function canonical(value) {
+        if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+        if (value && typeof value === "object") return "{" + Object.keys(value).sort().map(k => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}";
+        return JSON.stringify(value);
+      }
+      function syncEmpty(data) {
+        return !data.history.length && !data.activeSession && !Object.keys(data.muscleMap).length;
+      }
+      function validateSyncData(data) {
+        if (!data || data.version !== 1 || !Array.isArray(data.history) ||
+            !data.muscleMap || typeof data.muscleMap !== "object" || Array.isArray(data.muscleMap) ||
+            !(data.activeSession === null || (data.activeSession && data.activeSession.startTime)) ||
+            data.history.some(w => !w || !w.id || !w.startTime || !Array.isArray(w.exercises))) {
+          throw new Error("Cloud file has an invalid format. No data was changed.");
+        }
+        return data;
+      }
+      function encodeSync(value) {
+        const bytes = new TextEncoder().encode(JSON.stringify(value));
+        let binary = "";
+        for (let i=0;i<bytes.length;i+=8192) binary += String.fromCharCode(...bytes.subarray(i,i+8192));
+        return btoa(binary);
+      }
+      function decodeSync(value) {
+        return validateSyncData(JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(value.replace(/\s/g,"")), c => c.charCodeAt(0)))));
+      }
+      async function githubRequest(config, suffix, options = {}) {
+        return fetch("https://api.github.com/repos/" + config.repo + suffix, {
+          ...options, cache:"no-store",
+          headers:{"Authorization":"Bearer " + config.token,"Accept":"application/vnd.github+json","Content-Type":"application/json","X-GitHub-Api-Version":"2022-11-28"}
+        });
+      }
+      async function syncRemote(config) {
+        // Refuse to sync to a public or internal repository, even if the token allows it.
+        const check = await githubRequest(config, "");
+        if (!check.ok) throw new Error("Cannot access data repository (HTTP " + check.status + "). Check token and permissions.");
+        const meta = await check.json();
+        if (meta.private !== true || meta.visibility !== "private") throw new Error("Data repository must be private.");
+        const response = await githubRequest(config, "/contents/workout-data.json");
+        if (response.status === 404) return null;
+        if (!response.ok) throw new Error("Cloud read failed (HTTP " + response.status + ").");
+        const file = await response.json();
+        if (file.type !== "file" || file.encoding !== "base64" || !file.content || !file.sha) throw new Error("Cloud file cannot be read safely (possibly too large).");
+        return {sha:file.sha, data:decodeSync(file.content)};
+      }
+      async function syncWrite(config, data, remote) {
+        const body = {message:"Synchronize OLED FIT workouts",content:encodeSync(data)};
+        if (remote) body.sha = remote.sha;
+        const response = await githubRequest(config, "/contents/workout-data.json", {method:"PUT",body:JSON.stringify(body)});
+        if (!response.ok) throw new Error("Cloud save failed (HTTP " + response.status + "). Local data retained; retry to check for conflicts.");
+        const result = await response.json();
+        if (!result.content || !result.content.sha) throw new Error("Cloud save could not be verified.");
+        return result.content.sha;
+      }
+      function syncBase(config) {
+        try { return JSON.parse(localStorage.getItem(SYNC_BASE + config.repo) || "null"); } catch (_) { return null; }
+      }
+      function rememberSyncBase(config, data, sha) {
+        localStorage.setItem(SYNC_BASE + config.repo, JSON.stringify({sha, data}));
+      }
+      function syncCanApply() {
+        return !document.querySelector("dialog[open], .modal-overlay:not(.hidden)") &&
+          !["INPUT","TEXTAREA","SELECT"].includes(document.activeElement && document.activeElement.tagName);
+      }
+      function applyCloudData(data) {
+        validateSyncData(data);
+        const history = data.history.map(w => normalizeSession(w,true));
+        const active = data.activeSession ? normalizeSession(data.activeSession,false) : null;
+        if (history.some(w => !w) || (data.activeSession && !active)) throw new Error("Invalid cloud workout.");
+        const previous = Object.values(STORAGE_KEYS).map(k => [k,localStorage.getItem(k)]);
+        try {
+          localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(history));
+          localStorage.setItem(STORAGE_KEYS.MUSCLE_MAP, JSON.stringify(data.muscleMap));
+          if (active) localStorage.setItem(STORAGE_KEYS.ACTIVE,JSON.stringify(active));
+          else localStorage.removeItem(STORAGE_KEYS.ACTIVE);
+        } catch (error) {
+          for (const [k,v] of previous) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k,v); } catch (_) {} }
+          throw error;
+        }
+        state.history = history.sort((a,b) => b.startTime-a.startTime);
+        state.activeSession = active;
+        state.muscleMap = data.muscleMap;
+        state.lastSavedWorkout = null;
+        renderTrainView(); renderHistoryView(); renderAnalyzeView();
+        if (active) startChronometerLoop(); else stopChronometerLoop();
+      }
+      async function runGithubSync(choice) {
+        if (!syncConfig || syncBusy || (syncBlocked && !choice)) return;
+        if (!navigator.onLine) { syncStatus("Offline — local changes retained"); return; }
+        const config = syncConfig, generation = syncGeneration;
+        syncBusy = true;
+        syncStatus("Synchronizing…");
+        try {
+          const remote = await syncRemote(config);
+          if (generation !== syncGeneration) return;
+          const local = JSON.parse(JSON.stringify(syncSnapshot()));
+          const base = syncBase(config);
+          const localText = canonical(local);
+          const remoteText = remote && canonical(remote.data);
+          const baseText = base && canonical(base.data);
+          if (remote && localText === remoteText) {
+            rememberSyncBase(config,local,remote.sha);
+          } else if (choice === "cloud" && remote) {
+            if (!syncConflict || syncConflict.sha !== remote.sha || syncConflict.local !== localText) throw new Error("Data changed since conflict was detected. Check again before choosing.");
+            if (!syncCanApply()) throw new Error("Close editing dialogs before pulling cloud data.");
+            localStorage.setItem("oled_fit_sync_recovery",JSON.stringify(local));
+            applyCloudData(remote.data);
+            rememberSyncBase(config,syncSnapshot(),remote.sha);
+          } else if (choice === "local" || (!remote && !base) || (remote && base && remote.sha === base.sha)) {
+            if (choice === "local" && (!syncConflict || syncConflict.sha !== (remote && remote.sha) || syncConflict.local !== localText)) throw new Error("Data changed since conflict was detected. Check again before choosing.");
+            const sha = await syncWrite(config,local,remote);
+            if (generation !== syncGeneration) return;
+            rememberSyncBase(config,local,sha);
+          } else if (remote && ((base && localText === baseText) || (!base && syncEmpty(local)))) {
+            if (!syncCanApply()) { syncStatus("Cloud update ready — close editor to synchronize"); return; }
+            applyCloudData(remote.data);
+            rememberSyncBase(config,syncSnapshot(),remote.sha);
+          } else {
+            syncBlocked = true;
+            syncConflict = {sha:remote && remote.sha,local:localText};
+            syncStatus("Sync conflict — open GitHub Sync Settings to resolve. Both copies retained.");
+            return;
+          }
+          syncBlocked = false; syncConflict = null;
+          syncStatus("Synchronized — " + new Date().toLocaleTimeString());
+        } catch (error) {
+          syncStatus("Sync paused: " + error.message);
+        } finally { syncBusy = false; }
+      }
+      function scheduleGithubSync() {
+        if (!syncConfig || syncBlocked) return;
+        clearTimeout(syncTimer);
+        syncTimer = setTimeout(() => runGithubSync(), 2500);
+      }
+      function initGithubSync() {
+        try { syncConfig = JSON.parse(sessionStorage.getItem(SYNC_CONFIG) || localStorage.getItem(SYNC_CONFIG) || "null"); } catch (_) {}
+        if (syncConfig && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(syncConfig.repo || "")) syncConfig = null;
+        document.getElementById("btn-github-sync").addEventListener("click", openGithubSyncSettings);
+        window.addEventListener("online",scheduleGithubSync);
+        window.addEventListener("focus",scheduleGithubSync);
+        document.addEventListener("visibilitychange",() => { if (!document.hidden) scheduleGithubSync(); });
+        setInterval(() => { if (!document.hidden) runGithubSync(); }, 60000);
+        if (syncConfig) scheduleGithubSync();
+      }
+      function openGithubSyncSettings() {
+        const dialog = document.createElement("dialog");
+        dialog.setAttribute("aria-label","GitHub Sync Settings");
+        dialog.style.cssText="background:#000;color:#fff;border:1px solid #777;border-radius:12px;width:min(92vw,520px);max-height:85vh;overflow:auto;padding:16px;";
+        dialog.innerHTML='<form><h2>GitHub Sync Settings</h2><p>Use a separate private GitHub repository. Give a fine-grained token Contents read/write access to that repository only. Never share your token.</p><label>Private repository (owner/name)<input name="repo" required style="width:100%;margin:8px 0;"></label><label>GitHub access token<input name="token" type="password" autocomplete="off" required style="width:100%;margin:8px 0;"></label><label><input name="remember" type="checkbox"> Remember token on this device (stored in browser; use only on a trusted device)</label><p data-sync-msg role="status"></p><div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;"><button type="submit" class="btn-primary">Connect & Sync</button><button type="button" data-now class="btn-secondary">Sync Now</button><button type="button" data-disconnect class="btn-secondary">Disconnect</button><button type="button" data-close class="btn-secondary">Close</button></div><div data-conflict hidden><h3>Resolve conflict</h3><p>Both copies changed or contain different data. Export a JSON backup before choosing. Keep cloud replaces this device (a recovery snapshot is saved locally); keep local replaces the cloud copy. Other devices may still have unsynchronized changes.</p><button type="button" data-backup class="btn-secondary">Download local backup</button><button type="button" data-cloud class="btn-secondary">Keep cloud copy</button><button type="button" data-local class="btn-secondary">Keep this device copy</button></div></form>';
+        const form=dialog.querySelector("form");
+        form.elements.repo.value=syncConfig ? syncConfig.repo : "Dan6784/Workout-data";
+        form.elements.token.value=syncConfig ? syncConfig.token : "";
+        form.elements.remember.checked=!!localStorage.getItem(SYNC_CONFIG);
+        dialog.querySelector("[data-sync-msg]").textContent=document.getElementById("github-sync-status").textContent;
+        dialog.querySelector("[data-conflict]").hidden=!syncBlocked;
+        function close(){dialog.close();}
+        dialog.addEventListener("close",()=>{dialog.remove();document.getElementById("btn-github-sync").focus();});
+        dialog.querySelector("[data-close]").onclick=close;
+        form.addEventListener("submit",e=>{
+          e.preventDefault();
+          const repo=form.elements.repo.value.trim(), token=form.elements.token.value.trim();
+          if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || !token || repo.toLowerCase()==="dan6784/workout-training") {
+            dialog.querySelector("[data-sync-msg]").textContent="Enter a separate private repository and a valid token.";return;
+          }
+          const config={repo,token};
+          try {
+            localStorage.removeItem(SYNC_CONFIG);sessionStorage.removeItem(SYNC_CONFIG);
+            (form.elements.remember.checked?localStorage:sessionStorage).setItem(SYNC_CONFIG,JSON.stringify(config));
+          } catch (_) {dialog.querySelector("[data-sync-msg]").textContent="Cannot store configuration on this device.";return;}
+          syncConfig=config;syncGeneration++;syncBlocked=false;syncConflict=null;close();scheduleGithubSync();
+        });
+        dialog.querySelector("[data-now]").onclick=()=>{syncBlocked=false;syncConflict=null;close();scheduleGithubSync();};
+        dialog.querySelector("[data-disconnect]").onclick=()=>{
+          syncConfig=null;syncGeneration++;syncBlocked=false;syncConflict=null;clearTimeout(syncTimer);
+          localStorage.removeItem(SYNC_CONFIG);sessionStorage.removeItem(SYNC_CONFIG);
+          close();syncStatus("Disconnected — workout data stays on this device");
+        };
+        dialog.querySelector("[data-backup]").onclick=()=>{
+          const blob=new Blob([JSON.stringify(syncSnapshot(),null,2)],{type:"application/json"});
+          const url=URL.createObjectURL(blob), a=document.createElement("a");
+          a.href=url;a.download="oled-fit-sync-recovery.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+        };
+        for (const choice of ["cloud","local"]) dialog.querySelector("[data-"+choice+"]").onclick=()=>{
+          if (!window.confirm("Replace the "+(choice==="cloud"?"local":"cloud")+" copy with the "+(choice==="cloud"?"cloud":"local")+" copy?")) return;
+          close();runGithubSync(choice);
+        };
+        document.body.appendChild(dialog);dialog.showModal();
+      }
+
       function init() {
         loadState();
         bindEvents();
+        initGithubSync();
         renderTrainView();
         if (state.activeSession) {
           startChronometerLoop();
