@@ -1152,6 +1152,85 @@
     .toast.show {
       transform: translateX(-50%) translateY(0);
     }
+  
+    /* Visual refresh: OLED black, electric blue accents, accessible contrast. */
+    :root {
+      color-scheme: dark;
+      --surface-1: #0e131b;
+      --surface-2: #161e2a;
+      --surface-3: #222e3e;
+      --border: #303e50;
+      --border-strong: #52657d;
+      --text-secondary: #bdc9d8;
+      --text-muted: #9aaac0;
+      --accent: #85baff;
+      --accent-ink: #081322;
+      --radius-sm: 12px;
+      --radius-md: 16px;
+      --radius-lg: 22px;
+      --nav-height: 76px;
+    }
+    body { background: radial-gradient(ellipse at 50% 0, #101c2c 0, #000 420px); }
+    .app-container, .bottom-nav-inner { max-width: 760px; }
+    .app-container { padding: 22px 16px 30px; }
+    .page-header { padding-bottom: 18px; margin-bottom: 20px; }
+    .page-title { font-size: 23px; letter-spacing: -.025em; text-transform: none; }
+    .page-subtitle { font-size: 13px; }
+    .section-label { font-size: 12px; letter-spacing: .075em; }
+    .card, .exercise-card, .file-card, .metric-card, .week-card, .chart-box, .table-wrap {
+      background: var(--surface-1); border-color: var(--border);
+      box-shadow: 0 4px 16px #0003;
+    }
+    .card, .exercise-card, .file-card, .week-card { padding: 17px; margin-bottom: 14px; }
+    .start-hero, .chrono-panel {
+      background: linear-gradient(145deg, #16263d, #0b111a 65%);
+      border-color: #3e5674; box-shadow: 0 10px 32px #0006;
+    }
+    .start-hero { padding: 34px 20px 24px; }
+    .start-title { font-size: clamp(26px, 6vw, 36px); letter-spacing: -.035em; }
+    .start-date-badge, .session-file-tag { color: var(--accent); border-color: #49688e; }
+    .btn-primary, .btn-add-set, .status-pill.active, .week-badge {
+      background: var(--accent); color: var(--accent-ink); border-color: var(--accent);
+    }
+    .btn-primary:active, .btn-add-set:active { background: #b7d7ff; color: var(--accent-ink); }
+    .btn-secondary, .btn-undo-set, .chip { background: var(--surface-2); }
+    .btn-primary { letter-spacing: .015em; }
+    input[type="text"], select { background-color: #090e16; }
+    input:focus, select:focus { border-color: var(--accent); }
+    :focus-visible { outline: 3px solid var(--accent) !important; outline-offset: 3px; }
+    .chrono-time { color: var(--accent); font-variant-numeric: tabular-nums; letter-spacing: -.035em; }
+    .live-stat { background: #0a111c; padding: 14px 8px; }
+    .live-stat-val, .metric-value { font-size: 27px; letter-spacing: -.035em; font-variant-numeric: tabular-nums; }
+    .metric-card { padding: 16px; }
+    .metric-label, .live-stat-lbl { font-size: 11px; }
+    .exercise-name { font-size: 19px; letter-spacing: -.02em; }
+    .set-count-big { font-size: 34px; }
+    .muscle-pill, .file-duration { background: var(--surface-2); }
+    .muscle-bar-track { height: 7px; }
+    .muscle-bar-fill { background: var(--accent); }
+    .week-card.current-week { border-color: #6388b8; }
+    .analysis-table td { border-color: var(--border); }
+    .bottom-nav { background: #0b111af5; border-color: var(--border); box-shadow: 0 -8px 28px #0005; }
+    .nav-btn { letter-spacing: .035em; text-transform: none; font-size: 12px; }
+    .nav-btn.active { color: var(--accent); background: #85baff12; }
+    .nav-btn.active::before { background: var(--accent); height: 3px; border-radius: 0 0 4px 4px; }
+    .nav-dot { background: var(--accent); }
+    .modal-sheet { background: #0b111a; }
+    .toast { background: var(--accent); color: var(--accent-ink); }
+    @media (hover: hover) {
+      button:not(:disabled):hover { border-color: var(--accent); }
+      .file-card:hover { border-color: var(--accent); }
+    }
+    @media (max-width: 360px) {
+      .app-container { padding-inline: 10px; }
+      .exercise-card { padding: 12px; }
+      .btn-add-set { min-width: 88px; padding-inline: 10px; }
+      .page-title { font-size: 20px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+    }
+
   </style>
 </head>
 <body>
